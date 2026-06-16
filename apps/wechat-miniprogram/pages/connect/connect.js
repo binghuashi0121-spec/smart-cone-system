@@ -35,7 +35,7 @@ function normalizeDevice(item, channel) {
 
 function isTargetBleDevice(item) {
   const name = item && item.name ? item.name : ''
-  return name.indexOf('STC-CONE') !== -1 || name.indexOf('ESP_GPS') !== -1
+  return name.indexOf('ESP_GPS_BLE') !== -1 || name.indexOf('ESP_GPS') !== -1
 }
 
 Page({

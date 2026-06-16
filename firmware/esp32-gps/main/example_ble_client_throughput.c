@@ -41,14 +41,12 @@
 ///Declare static functions
 static void gatts_profile_a_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param);
 
-#define GATTS_SERVICE_UUID_TEST_A   0xFFE0
-#define GATTS_GPS_CHAR_UUID         0xFFE1
-#define GATTS_CONTROL_CHAR_UUID     0xFFE2
-#define GATTS_DEVICE_INFO_CHAR_UUID 0xFFE3
+#define GATTS_SERVICE_UUID_TEST_A   0x00FF
+#define GATTS_GPS_CHAR_UUID         0xFF01
 #define GATTS_DESCR_UUID_TEST_A     0x3333
-#define GATTS_NUM_HANDLE_TEST_A     8
+#define GATTS_NUM_HANDLE_TEST_A     4
 
-#define TEST_DEVICE_NAME            "STC-CONE-001"
+#define TEST_DEVICE_NAME            "ESP_GPS_BLE"
 #define TEST_FW_VERSION             "1.0.0"
 #define DEFAULT_BATTERY_PERCENT     85
 #define TEST_MANUFACTURER_DATA_LEN  17
@@ -61,8 +59,6 @@ static uint8_t char1_str[] = {0x11, 0x22, 0x33};
 static esp_gatt_char_prop_t a_property = 0;
 static uint16_t gps_char_handle = 0;
 static uint16_t gps_descr_handle = 0;
-static uint16_t control_char_handle = 0;
-static uint16_t device_info_char_handle = 0;
 static uint16_t adding_char_uuid = 0;
 
 static esp_attr_value_t gatts_demo_char1_val =
@@ -89,7 +85,7 @@ static uint8_t raw_scan_rsp_data[] = {
 
 static uint8_t adv_service_uuid128[32] = {
     /* LSB <--------------------------------------------------------------------------------> MSB */
-    0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00, 0xe0, 0xff, 0x00, 0x00,
+    0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00,
 };
 
 // The length of adv data must be less than 31 bytes
@@ -176,6 +172,83 @@ void example_exec_write_event_env(prepare_type_env_t *prepare_write_env, esp_ble
 static int read_battery_percent(void)
 {
     return DEFAULT_BATTERY_PERCENT;
+}
+
+static bool relay_on = false;
+static bool voice_repeat_on = false;
+static int voice_interval_ms = 3000;
+
+static void send_protocol_notify(const char *message)
+{
+    if (!message || gps_char_handle == 0 || gl_profile_tab[PROFILE_A_APP_ID].conn_id == 0xffff) {
+        return;
+    }
+    esp_ble_gatts_send_indicate(gl_profile_tab[PROFILE_A_APP_ID].gatts_if,
+                                gl_profile_tab[PROFILE_A_APP_ID].conn_id,
+                                gps_char_handle,
+                                strlen(message),
+                                (uint8_t *)message,
+                                false);
+}
+
+static void build_state_message(char *buffer, size_t buffer_len)
+{
+    snprintf(buffer, buffer_len, "STATE|RELAY=%s|VOICE_REPEAT=%s|VOICE_INTERVAL=%d",
+             relay_on ? "ON" : "OFF",
+             voice_repeat_on ? "ON" : "OFF",
+             voice_interval_ms);
+}
+
+static void send_state_notify(void)
+{
+    char state[96];
+    build_state_message(state, sizeof(state));
+    send_protocol_notify(state);
+}
+
+static void handle_protocol_command(char *command)
+{
+    if (!command) {
+        send_protocol_notify("ERR|UNKNOWN_CMD");
+        return;
+    }
+    command[strcspn(command, "\r\n")] = 0;
+    ESP_LOGI(GATTS_TAG, "Protocol command: %s", command);
+
+    if (strcmp(command, "PING") == 0) {
+        send_protocol_notify("ACK|CONNECTED|OK");
+    } else if (strcmp(command, "GET_STATE") == 0) {
+        send_state_notify();
+    } else if (strcmp(command, "RELAY_ON") == 0) {
+        relay_on = true;
+        send_protocol_notify("ACK|RELAY_ON|OK");
+        send_state_notify();
+    } else if (strcmp(command, "RELAY_OFF") == 0) {
+        relay_on = false;
+        send_protocol_notify("ACK|RELAY_OFF|OK");
+        send_state_notify();
+    } else if (strcmp(command, "VOICE_PLAY") == 0) {
+        send_protocol_notify("ACK|VOICE_PLAY|OK");
+    } else if (strcmp(command, "VOICE_REPEAT_ON") == 0) {
+        voice_repeat_on = true;
+        send_protocol_notify("ACK|VOICE_REPEAT_ON|OK");
+        send_state_notify();
+    } else if (strcmp(command, "VOICE_REPEAT_OFF") == 0) {
+        voice_repeat_on = false;
+        send_protocol_notify("ACK|VOICE_REPEAT_OFF|OK");
+        send_state_notify();
+    } else if (strncmp(command, "VOICE_INTERVAL=", 15) == 0) {
+        int interval = atoi(command + 15);
+        if (interval < 500) {
+            send_protocol_notify("ERR|VOICE_INTERVAL|MIN_500");
+            return;
+        }
+        voice_interval_ms = interval;
+        send_protocol_notify("ACK|VOICE_INTERVAL|OK");
+        send_state_notify();
+    } else {
+        send_protocol_notify("ERR|UNKNOWN_CMD");
+    }
 }
 
 static esp_err_t add_profile_char(uint16_t uuid16, esp_gatt_char_prop_t property, esp_gatt_perm_t perm)
@@ -418,12 +491,11 @@ static void gatts_profile_a_event_handler(esp_gatts_cb_event_t event, esp_gatt_i
         esp_gatt_rsp_t rsp;
         memset(&rsp, 0, sizeof(esp_gatt_rsp_t));
         rsp.attr_value.handle = param->read.handle;
-        if (param->read.handle == device_info_char_handle) {
-            char device_info[64];
-            snprintf(device_info, sizeof(device_info), "{\"id\":\"%s\",\"bat\":%d,\"fw\":\"%s\"}",
-                     TEST_DEVICE_NAME, read_battery_percent(), TEST_FW_VERSION);
-            rsp.attr_value.len = strlen(device_info);
-            memcpy(rsp.attr_value.value, device_info, rsp.attr_value.len);
+        if (param->read.handle == gps_char_handle) {
+            char state[96];
+            build_state_message(state, sizeof(state));
+            rsp.attr_value.len = strlen(state);
+            memcpy(rsp.attr_value.value, state, rsp.attr_value.len);
         }
         esp_ble_gatts_send_response(gatts_if, param->read.conn_id, param->read.trans_id,
                                     ESP_GATT_OK, &rsp);
@@ -434,12 +506,12 @@ static void gatts_profile_a_event_handler(esp_gatts_cb_event_t event, esp_gatt_i
         if (!param->write.is_prep){
             ESP_LOGI(GATTS_TAG, "GATT_WRITE_EVT, value len %d, value :", param->write.len);
             ESP_LOG_BUFFER_HEX(GATTS_TAG, param->write.value, param->write.len);
-            if (param->write.handle == control_char_handle) {
+            if (param->write.handle == gps_char_handle) {
                 char command[128];
                 int copy_len = param->write.len < (sizeof(command) - 1) ? param->write.len : (sizeof(command) - 1);
                 memcpy(command, param->write.value, copy_len);
                 command[copy_len] = 0;
-                ESP_LOGI(GATTS_TAG, "Control command: %s", command);
+                handle_protocol_command(command);
             }
         }
         example_write_event_env(gatts_if, &a_prepare_write_env, param);
@@ -460,8 +532,8 @@ static void gatts_profile_a_event_handler(esp_gatts_cb_event_t event, esp_gatt_i
         gl_profile_tab[PROFILE_A_APP_ID].service_handle = param->create.service_handle;
 
         esp_ble_gatts_start_service(gl_profile_tab[PROFILE_A_APP_ID].service_handle);
-        a_property = ESP_GATT_CHAR_PROP_BIT_NOTIFY;
-        esp_err_t add_char_ret = add_profile_char(GATTS_GPS_CHAR_UUID, a_property, ESP_GATT_PERM_READ);
+        a_property = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
+        esp_err_t add_char_ret = add_profile_char(GATTS_GPS_CHAR_UUID, a_property, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE);
         if (add_char_ret){
             ESP_LOGE(GATTS_TAG, "add char failed, error code =%x",add_char_ret);
         }
@@ -477,10 +549,6 @@ static void gatts_profile_a_event_handler(esp_gatts_cb_event_t event, esp_gatt_i
         if (adding_char_uuid == GATTS_GPS_CHAR_UUID) {
             gps_char_handle = param->add_char.attr_handle;
             gl_profile_tab[PROFILE_A_APP_ID].char_handle = param->add_char.attr_handle;
-        } else if (adding_char_uuid == GATTS_CONTROL_CHAR_UUID) {
-            control_char_handle = param->add_char.attr_handle;
-        } else if (adding_char_uuid == GATTS_DEVICE_INFO_CHAR_UUID) {
-            device_info_char_handle = param->add_char.attr_handle;
         }
         esp_err_t get_attr_ret = esp_ble_gatts_get_attr_value(param->add_char.attr_handle,  &length, &prf_char);
         if (get_attr_ret == ESP_FAIL){
@@ -498,11 +566,6 @@ static void gatts_profile_a_event_handler(esp_gatts_cb_event_t event, esp_gatt_i
             if (add_descr_ret){
                 ESP_LOGE(GATTS_TAG, "add char descr failed, error code =%x", add_descr_ret);
             }
-        } else if (adding_char_uuid == GATTS_CONTROL_CHAR_UUID) {
-            esp_err_t add_info_ret = add_profile_char(GATTS_DEVICE_INFO_CHAR_UUID, ESP_GATT_CHAR_PROP_BIT_READ, ESP_GATT_PERM_READ);
-            if (add_info_ret){
-                ESP_LOGE(GATTS_TAG, "add device info char failed, error code =%x", add_info_ret);
-            }
         }
         break;
     }
@@ -511,12 +574,6 @@ static void gatts_profile_a_event_handler(esp_gatts_cb_event_t event, esp_gatt_i
         gl_profile_tab[PROFILE_A_APP_ID].descr_handle = param->add_char_descr.attr_handle;
         ESP_LOGI(GATTS_TAG, "ADD_DESCR_EVT, status %d, attr_handle %d, service_handle %d",
                  param->add_char_descr.status, param->add_char_descr.attr_handle, param->add_char_descr.service_handle);
-        {
-            esp_err_t add_control_ret = add_profile_char(GATTS_CONTROL_CHAR_UUID, ESP_GATT_CHAR_PROP_BIT_WRITE, ESP_GATT_PERM_WRITE);
-            if (add_control_ret){
-                ESP_LOGE(GATTS_TAG, "add control char failed, error code =%x", add_control_ret);
-            }
-        }
         break;
     case ESP_GATTS_DELETE_EVT:
         break;

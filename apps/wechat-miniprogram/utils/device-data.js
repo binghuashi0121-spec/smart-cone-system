@@ -3,10 +3,11 @@ const mock = require('./mock.js')
 const bluetoothConfig = {
   useRealBluetooth: true,
   discoveryDuration: 1800,
-  serviceId: '0000FFE0-0000-1000-8000-00805F9B34FB',
-  characteristicId: '0000FFE1-0000-1000-8000-00805F9B34FB',
-  controlCharacteristicId: '0000FFE2-0000-1000-8000-00805F9B34FB',
-  deviceInfoCharacteristicId: '0000FFE3-0000-1000-8000-00805F9B34FB'
+  serviceId: '000000FF-0000-1000-8000-00805F9B34FB',
+  characteristicId: '0000FF01-0000-1000-8000-00805F9B34FB',
+  controlCharacteristicId: '0000FF01-0000-1000-8000-00805F9B34FB',
+  deviceInfoCharacteristicId: '0000FF01-0000-1000-8000-00805F9B34FB',
+  stateWaitTimeout: 2500
 }
 
 const bleState = {
@@ -15,13 +16,18 @@ const bleState = {
   serviceId: '',
   notifyCharacteristicId: '',
   controlCharacteristicId: '',
-  listenerReady: false
+  listenerReady: false,
+  protocolState: {},
+  lastAck: null,
+  lastError: null,
+  lastMessage: null,
+  stateWaiters: []
 }
 
 const bluetoothMockDevices = [
-  { id: 'ble-024', name: 'STC-CONE-024', rssi: -42, distance: '约 1.8m', status: '可连接' },
-  { id: 'ble-025', name: 'STC-CONE-025', rssi: -56, distance: '约 3.4m', status: '可连接' },
-  { id: 'ble-031', name: 'STC-CONE-031', rssi: -71, distance: '约 6.2m', status: '信号弱' }
+  { id: 'ble-024', name: 'ESP_GPS_BLE-024', rssi: -42, distance: '约 1.8m', status: '可连接' },
+  { id: 'ble-025', name: 'ESP_GPS_BLE-025', rssi: -56, distance: '约 3.4m', status: '可连接' },
+  { id: 'ble-031', name: 'ESP_GPS_BLE-031', rssi: -71, distance: '约 6.2m', status: '信号弱' }
 ]
 
 const networkMockDevices = [
@@ -73,7 +79,8 @@ function distanceFromRssi(rssi) {
 
 function isConeBleDevice(device) {
   const name = device && (device.name || device.localName || '')
-  return name.indexOf('STC-CONE') !== -1 || name.indexOf('ESP_GPS') !== -1
+  return name.indexOf('ESP_GPS_BLE') !== -1 ||
+    name.indexOf('ESP_GPS') !== -1
 }
 
 function normalizeBluetoothDevice(device) {
@@ -91,15 +98,20 @@ function normalizeBluetoothDevice(device) {
 }
 
 function ab2str(buffer) {
-  return String.fromCharCode.apply(null, new Uint8Array(buffer))
+  if (typeof TextDecoder !== 'undefined') {
+    return new TextDecoder('utf-8').decode(buffer)
+  }
+  return decodeURIComponent(escape(String.fromCharCode.apply(null, new Uint8Array(buffer))))
 }
 
 function str2ab(str) {
-  const buffer = new ArrayBuffer(str.length)
-  const dataView = new Uint8Array(buffer)
-  for (let i = 0; i < str.length; i += 1) {
-    dataView[i] = str.charCodeAt(i)
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str).buffer
   }
+  const encoded = unescape(encodeURIComponent(str))
+  const buffer = new ArrayBuffer(encoded.length)
+  const dataView = new Uint8Array(buffer)
+  for (let i = 0; i < encoded.length; i += 1) dataView[i] = encoded.charCodeAt(i)
   return buffer
 }
 
@@ -147,6 +159,137 @@ function saveGpsData(deviceId, payload) {
   }
 }
 
+function parseKeyValuePayload(parts) {
+  const payload = {}
+  ;(parts || []).forEach(item => {
+    const index = item.indexOf('=')
+    if (index <= 0) return
+    payload[item.slice(0, index)] = item.slice(index + 1)
+  })
+  return payload
+}
+
+function parseBleMessage(text) {
+  const value = String(text || '').trim()
+  if (!value) return { type: 'EMPTY', raw: value }
+  if (value[0] === '{') {
+    try {
+      return { type: 'GPS_JSON', raw: value, payload: JSON.parse(value) }
+    } catch (error) {
+      return { type: 'INVALID_JSON', raw: value, error }
+    }
+  }
+
+  const parts = value.split('|')
+  if (parts[0] === 'ACK') {
+    return {
+      type: 'ACK',
+      raw: value,
+      command: parts[1] || '',
+      status: parts[2] || ''
+    }
+  }
+  if (parts[0] === 'STATE') {
+    return {
+      type: 'STATE',
+      raw: value,
+      state: parseKeyValuePayload(parts.slice(1))
+    }
+  }
+  if (parts[0] === 'ERR') {
+    return {
+      type: 'ERR',
+      raw: value,
+      code: parts[1] || '',
+      reason: parts[2] || ''
+    }
+  }
+  return { type: 'UNKNOWN', raw: value }
+}
+
+function saveProtocolMessage(deviceId, message) {
+  const globalData = ensureGlobalBleStore()
+  if (!globalData) return
+  bleState.lastMessage = message
+  globalData.bleLastMessage = message
+  if (message.type === 'ACK') {
+    bleState.lastAck = message
+    globalData.bleLastAck = message
+  } else if (message.type === 'ERR') {
+    bleState.lastError = message
+    globalData.bleLastError = message
+  } else if (message.type === 'STATE') {
+    bleState.protocolState = {
+      ...(bleState.protocolState || {}),
+      ...(message.state || {})
+    }
+    globalData.bleProtocolState = { ...bleState.protocolState }
+    if (deviceId) {
+      globalData.deviceGpsData[deviceId] = {
+        ...(globalData.deviceGpsData[deviceId] || {}),
+        deviceId,
+        name: bleState.connectedDeviceName,
+        online: true,
+        locating: false,
+        protocolState: { ...bleState.protocolState },
+        updatedAt: Date.now()
+      }
+    }
+    resolveStateWaiters(message)
+  }
+}
+
+function resolveStateWaiters(message) {
+  const waiters = bleState.stateWaiters.splice(0)
+  waiters.forEach(item => {
+    clearTimeout(item.timer)
+    item.resolve(message)
+  })
+}
+
+function waitForState(timeout) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      bleState.stateWaiters = bleState.stateWaiters.filter(item => item.resolve !== resolve)
+      reject(new Error('BLE state response timeout'))
+    }, timeout || bluetoothConfig.stateWaitTimeout)
+    bleState.stateWaiters.push({ resolve, reject, timer })
+  })
+}
+
+function buildControlCommand(uiState) {
+  const state = uiState || {}
+  if (state.command) return String(state.command)
+  const commands = []
+  if (Object.prototype.hasOwnProperty.call(state, 'ledOn')) {
+    commands.push(state.ledOn ? 'RELAY_ON' : 'RELAY_OFF')
+  }
+  if (Object.prototype.hasOwnProperty.call(state, 'soundOn')) {
+    if (state.soundOn) {
+      commands.push('VOICE_PLAY')
+      commands.push('VOICE_REPEAT_ON')
+    } else {
+      commands.push('VOICE_REPEAT_OFF')
+    }
+  }
+  if (state.voiceInterval) {
+    commands.push('VOICE_INTERVAL=' + Number(state.voiceInterval))
+  } else if (state.flashRate) {
+    const intervalMap = { slow: 8000, medium: 5000, fast: 3000 }
+    commands.push('VOICE_INTERVAL=' + (intervalMap[state.flashRate] || intervalMap.medium))
+  }
+  return commands.length ? commands : ['GET_STATE']
+}
+
+function stateToUi(state) {
+  const value = state || bleState.protocolState || {}
+  return {
+    ledOn: value.RELAY ? value.RELAY === 'ON' : undefined,
+    soundOn: value.VOICE_REPEAT ? value.VOICE_REPEAT === 'ON' : undefined,
+    voiceInterval: value.VOICE_INTERVAL ? Number(value.VOICE_INTERVAL) : undefined
+  }
+}
+
 function setupBleListeners() {
   if (bleState.listenerReady || typeof wx === 'undefined') return
   if (typeof wx.onBLECharacteristicValueChange === 'function') {
@@ -154,10 +297,14 @@ function setupBleListeners() {
       if (!res || normalizeUuid(res.characteristicId) !== normalizeUuid(bleState.notifyCharacteristicId)) return
       try {
         const text = ab2str(res.value)
-        const payload = JSON.parse(text)
-        saveGpsData(res.deviceId || bleState.connectedDeviceId, payload)
+        const message = parseBleMessage(text)
+        if (message.type === 'GPS_JSON') {
+          saveGpsData(res.deviceId || bleState.connectedDeviceId, message.payload)
+          return
+        }
+        saveProtocolMessage(res.deviceId || bleState.connectedDeviceId, message)
       } catch (error) {
-        console.warn('parse ble gps data failed', error)
+        console.warn('parse ble message failed', error)
       }
     })
   }
@@ -267,60 +414,92 @@ function connectRealBluetoothDevice(device) {
       })
     })
     .then(charResult => {
-      const notifyChar = findCharacteristic(charResult.characteristics, bluetoothConfig.characteristicId, 'notify')
-      const controlChar = findCharacteristic(charResult.characteristics, bluetoothConfig.controlCharacteristicId, 'write')
-      if (!notifyChar) throw new Error('notify characteristic not found')
-      if (!controlChar) throw new Error('control characteristic not found')
+      const protocolChar = findCharacteristic(charResult.characteristics, bluetoothConfig.characteristicId, 'notify')
+        || findCharacteristic(charResult.characteristics, bluetoothConfig.characteristicId, 'write')
+      if (!protocolChar) throw new Error('protocol characteristic not found')
       bleState.connectedDeviceId = target.deviceId
       bleState.connectedDeviceName = target.name
-      bleState.notifyCharacteristicId = notifyChar.uuid
-      bleState.controlCharacteristicId = controlChar.uuid
+      bleState.notifyCharacteristicId = protocolChar.uuid
+      bleState.controlCharacteristicId = protocolChar.uuid
       return wxPromise('notifyBLECharacteristicValueChange', {
         deviceId: target.deviceId,
         serviceId: bleState.serviceId,
-        characteristicId: notifyChar.uuid,
+        characteristicId: protocolChar.uuid,
         state: true
       })
     })
     .then(() => {
+      const statePromise = waitForState(bluetoothConfig.stateWaitTimeout)
+      return writeControlCommand('GET_STATE', target.deviceId)
+        .then(() => statePromise)
+    })
+    .then(() => {
       const globalData = ensureGlobalBleStore()
+      const bindResult = {
+        success: true,
+        deviceId: target.deviceId,
+        serviceId: bleState.serviceId,
+        characteristicId: bleState.notifyCharacteristicId,
+        controlCharacteristicId: bleState.controlCharacteristicId,
+        protocolState: { ...bleState.protocolState },
+        boundAt: Date.now(),
+        message: '蓝牙设备已连接'
+      }
       if (globalData) {
         globalData.deviceGpsData[target.deviceId] = {
           ...(globalData.deviceGpsData[target.deviceId] || {}),
           deviceId: target.deviceId,
           name: target.name,
           online: true,
-          locating: true,
+          locating: false,
+          protocolState: { ...bleState.protocolState },
           updatedAt: Date.now()
         }
       }
+      wx.setStorageSync('lastBoundDevice', bindResult)
       updateConnectionState(true, target.deviceId)
-      return {
-        success: true,
-        deviceId: target.deviceId,
-        serviceId: bleState.serviceId,
-        characteristicId: bleState.notifyCharacteristicId,
-        controlCharacteristicId: bleState.controlCharacteristicId,
-        message: '蓝牙设备已连接'
-      }
+      return bindResult
     })
 }
 
-function writeControlCommand(command, deviceId) {
+function writeBleCommand(command, deviceId) {
   if (!bluetoothConfig.useRealBluetooth) {
-    return resolveLater({ success: true, mock: true }, 120)
+    return resolveLater({ success: true, mock: true, payload: command }, 120)
   }
   const targetDeviceId = deviceId || bleState.connectedDeviceId
   if (!targetDeviceId || !bleState.serviceId || !bleState.controlCharacteristicId) {
     return Promise.reject(new Error('BLE device is not connected'))
   }
-  const payload = typeof command === 'string' ? command : JSON.stringify(command)
+  const payload = typeof command === 'string' ? command : String(command)
   return wxPromise('writeBLECharacteristicValue', {
     deviceId: targetDeviceId,
     serviceId: bleState.serviceId,
     characteristicId: bleState.controlCharacteristicId,
     value: str2ab(payload)
   }).then(() => ({ success: true, deviceId: targetDeviceId, payload }))
+}
+
+function writeControlCommand(command, deviceId) {
+  const commands = Array.isArray(command) ? command : buildControlCommand(command)
+  const queue = Array.isArray(commands) ? commands : [commands]
+  return queue.reduce((promise, item) => {
+    return promise.then(results => writeBleCommand(item, deviceId).then(result => results.concat(result)))
+  }, Promise.resolve([])).then(results => ({
+    success: true,
+    deviceId: deviceId || bleState.connectedDeviceId,
+    results,
+    payload: results.map(item => item.payload).join(',')
+  }))
+}
+
+function syncBleState() {
+  if (!bluetoothConfig.useRealBluetooth) {
+    return resolveLater({ success: true, mock: true, state: {} }, 120)
+  }
+  const statePromise = waitForState(bluetoothConfig.stateWaitTimeout)
+  return writeBleCommand('GET_STATE')
+    .then(() => statePromise)
+    .then(message => ({ success: true, state: message.state, uiState: stateToUi(message.state) }))
 }
 
 function runNearbyDiagnosis() {
@@ -345,7 +524,12 @@ module.exports = {
   bindNetworkDevice,
   scanRealBluetoothDevices,
   connectRealBluetoothDevice,
+  parseBleMessage,
+  buildControlCommand,
+  stateToUi,
+  writeBleCommand,
   writeControlCommand,
+  syncBleState,
   runNearbyDiagnosis,
   ab2str
 }

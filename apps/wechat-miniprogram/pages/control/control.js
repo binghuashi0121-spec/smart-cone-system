@@ -135,6 +135,18 @@ function canWriteBle() {
   return deviceData.getBluetoothConfig().useRealBluetooth && getApp().globalData.bleConnected
 }
 
+function applyBleUiState(page, uiState) {
+  const next = {}
+  if (typeof uiState.ledOn === 'boolean') next.ledOn = uiState.ledOn
+  if (typeof uiState.soundOn === 'boolean') next.soundOn = uiState.soundOn
+  if (uiState.voiceInterval) {
+    if (uiState.voiceInterval <= 3000) next.flashRate = 'fast'
+    else if (uiState.voiceInterval >= 8000) next.flashRate = 'slow'
+    else next.flashRate = 'medium'
+  }
+  if (Object.keys(next).length) page.setData(next)
+}
+
 Page({
   data: {
     currentPage: 'control',
@@ -144,6 +156,7 @@ Page({
     selectedMode: initialWarningMode(),
     selectedModeMeta: modeMeta(initialWarningMode()),
     showDevicePicker: false,
+    showDeviceFilterPanel: false,
     deviceFilter: 'all',
     deviceFilters,
     controlDevices,
@@ -185,6 +198,20 @@ Page({
         feedbackSub: '当前仅调整该设备参数'
       })
     }
+    if (canWriteBle()) {
+      deviceData.syncBleState().then(result => {
+        applyBleUiState(this, result.uiState || {})
+        this.setData({
+          feedback: '已同步 ESP 当前状态',
+          feedbackSub: '页面参数以 BLE STATE 回包为准'
+        })
+      }).catch(() => {
+        this.setData({
+          feedback: 'BLE 状态同步失败',
+          feedbackSub: '请确认设备仍在连接范围内'
+        })
+      })
+    }
   },
 
   switchTab(e) {
@@ -199,17 +226,63 @@ Page({
     this.setData({
       selectedScope: key,
       showDevicePicker: key === 'single',
+      showDeviceFilterPanel: false,
+      deviceFilter: 'all',
+      filteredControlDevices: filterControlDevices('all'),
       feedback: key === 'single' ? '已进入' + this.data.selectedDeviceId + '单设备控制' : '已向18台设备发送指令',
       feedbackSub: key === 'single' ? '当前仅调整该设备参数' : '17台执行成功，1台离线'
     })
   },
 
   openDevicePicker() {
-    this.setData({ showDevicePicker: true })
+    this.setData({
+      showDevicePicker: true,
+      showDeviceFilterPanel: false,
+      deviceFilter: 'all',
+      filteredControlDevices: filterControlDevices('all')
+    })
   },
 
   closeDevicePicker() {
-    this.setData({ showDevicePicker: false })
+    this.setData({
+      showDevicePicker: false,
+      showDeviceFilterPanel: false
+    })
+  },
+
+  onDevicePickerTouchStart(e) {
+    const touch = e.touches && e.touches[0]
+    if (!touch) return
+    this.devicePickerTouch = {
+      startX: touch.clientX,
+      startY: touch.clientY,
+      currentX: touch.clientX,
+      currentY: touch.clientY
+    }
+  },
+
+  onDevicePickerTouchMove(e) {
+    const touch = e.touches && e.touches[0]
+    if (!touch || !this.devicePickerTouch) return
+    this.devicePickerTouch.currentX = touch.clientX
+    this.devicePickerTouch.currentY = touch.clientY
+  },
+
+  onDevicePickerTouchEnd() {
+    const touch = this.devicePickerTouch
+    this.devicePickerTouch = null
+    if (!touch) return
+    const deltaX = touch.currentX - touch.startX
+    const deltaY = Math.abs(touch.currentY - touch.startY)
+    if (touch.startX <= 120 && deltaX > 90 && deltaX > deltaY * 1.4) {
+      this.closeDevicePicker()
+    }
+  },
+
+  toggleDeviceFilterPanel() {
+    this.setData({
+      showDeviceFilterPanel: !this.data.showDeviceFilterPanel
+    })
   },
 
   selectDeviceFilter(e) {
@@ -228,6 +301,7 @@ Page({
       ...meta,
       selectedScope: 'single',
       showDevicePicker: false,
+      showDeviceFilterPanel: false,
       feedback: '已选择' + meta.selectedDeviceId + '单设备控制',
       feedbackSub: meta.selectedDevice && !meta.selectedDevice.online ? '设备离线，参数将暂存并在恢复连接后同步' : '当前仅调整该设备参数'
     })
@@ -277,14 +351,18 @@ Page({
 
   sendCommand() {
     const selectedMode = this.data.selectedMode
-    const command = { cmd: 'set_mode', mode: selectedMode }
+    const command = deviceData.buildControlCommand({
+      ledOn: this.data.ledOn,
+      soundOn: this.data.soundOn,
+      flashRate: this.data.flashRate
+    })
     if (canWriteBle()) {
       deviceData.writeControlCommand(command, bleWriteDeviceId(this.data.selectedDeviceId)).then(() => {
         getApp().globalData.warningMode = selectedMode
         wx.setStorageSync('warningMode', selectedMode)
         this.setData({
           feedback: this.data.selectedScope === 'single' ? '已向' + this.data.selectedDeviceId + '下发单设备指令' : '已通过 BLE 下发控制指令',
-          feedbackSub: modeLabels[selectedMode] + '已写入路锥控制特征'
+          feedbackSub: command.join(' / ')
         })
         wx.showToast({ title: '控制指令已下发', icon: 'success' })
       }).catch(() => {
@@ -296,23 +374,13 @@ Page({
       })
       return
     }
-    if (this.data.selectedScope === 'single') {
-      const selectedDevice = this.data.selectedDevice || findDevice(this.data.selectedDeviceId)
-      const isOffline = selectedDevice && !selectedDevice.online
-      this.setData({
-        feedback: isOffline ? this.data.selectedDeviceId + '离线，指令已暂存' : '已向' + this.data.selectedDeviceId + '下发单设备指令',
-        feedbackSub: isOffline ? '恢复连接后将自动同步灯光与声音参数' : '定位、灯光与声音参数已单独同步'
-      })
-      wx.showToast({ title: isOffline ? '离线设备指令已暂存' : '单设备指令已下发', icon: isOffline ? 'none' : 'success' })
-      return
-    }
     getApp().globalData.warningMode = selectedMode
     wx.setStorageSync('warningMode', selectedMode)
     this.setData({
-      feedback: '已向18台设备发送指令',
-      feedbackSub: modeLabels[selectedMode] + '已同步到首页地图场景'
+      feedback: this.data.selectedScope === 'single' ? '未连接 BLE，已保留当前单设备设置' : '未连接 BLE，已保留当前控制设置',
+      feedbackSub: command.join(' / ')
     })
-    wx.showToast({ title: '控制指令已下发', icon: 'success' })
+    wx.showToast({ title: '当前未连接 BLE', icon: 'none' })
   },
 
   viewFeedback() {
