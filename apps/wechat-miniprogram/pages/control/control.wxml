@@ -143,6 +143,53 @@
     </view>
   </view>
 
+  <view wx:if="{{selectedScope == 'single'}}" class="panel control-panel chassis-control-panel">
+    <view class="section-title chassis-section-title">
+      <view class="chassis-title-left">
+        <view class="chassis-title-icon">
+          <text>✣</text>
+        </view>
+        <text>底盘操控</text>
+      </view>
+      <text class="chassis-status-chip chassis-motion-{{chassisMotion}}">{{chassisMotionLabel}}</text>
+    </view>
+    <view class="settings-box chassis-settings-box">
+      <view class="control-row chassis-speed-row">
+        <view class="row-label chassis-speed-label"><image class="ui-icon-sm" src="/assets/icons/pages/control/flash-rate.svg" mode="aspectFit"></image><text>移动速度</text></view>
+        <view class="segmented chassis-speed-segmented">
+          <button class="{{chassisSpeed == 'low' ? 'active' : ''}}" bindtap="selectChassisSpeed" data-speed="low">低速</button>
+          <button class="{{chassisSpeed == 'medium' ? 'active' : ''}}" bindtap="selectChassisSpeed" data-speed="medium">中速</button>
+          <button class="{{chassisSpeed == 'high' ? 'active' : ''}}" bindtap="selectChassisSpeed" data-speed="high">高速</button>
+        </view>
+      </view>
+      <view class="chassis-pad">
+        <button class="chassis-btn direction forward {{chassisMotion == 'forward' ? 'active' : ''}} {{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked ? 'disabled' : ''}}" disabled="{{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked}}" data-motion="forward" bindtouchstart="startChassisMove" bindtouchend="stopChassisMove" bindtouchcancel="stopChassisMove" bindmousedown="startChassisMove" bindmouseup="stopChassisMove" bindmouseleave="stopChassisMove">
+          <text class="chassis-btn-icon">↑</text><text>前进</text>
+        </button>
+        <button class="chassis-btn direction left {{chassisMotion == 'left' ? 'active' : ''}} {{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked ? 'disabled' : ''}}" disabled="{{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked}}" data-motion="left" bindtouchstart="startChassisMove" bindtouchend="stopChassisMove" bindtouchcancel="stopChassisMove" bindmousedown="startChassisMove" bindmouseup="stopChassisMove" bindmouseleave="stopChassisMove">
+          <text class="chassis-btn-icon">‹‹</text><text>左移</text>
+        </button>
+        <button class="chassis-btn stop {{chassisEmergencyLocked ? 'locked' : ''}}" bindtap="sendChassisStop">
+          <text class="chassis-btn-icon">□</text><text>急停</text>
+        </button>
+        <button class="chassis-btn direction right {{chassisMotion == 'right' ? 'active' : ''}} {{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked ? 'disabled' : ''}}" disabled="{{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked}}" data-motion="right" bindtouchstart="startChassisMove" bindtouchend="stopChassisMove" bindtouchcancel="stopChassisMove" bindmousedown="startChassisMove" bindmouseup="stopChassisMove" bindmouseleave="stopChassisMove">
+          <text class="chassis-btn-icon">››</text><text>右移</text>
+        </button>
+        <button class="chassis-btn direction backward {{chassisMotion == 'backward' ? 'active' : ''}} {{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked ? 'disabled' : ''}}" disabled="{{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked}}" data-motion="backward" bindtouchstart="startChassisMove" bindtouchend="stopChassisMove" bindtouchcancel="stopChassisMove" bindmousedown="startChassisMove" bindmouseup="stopChassisMove" bindmouseleave="stopChassisMove">
+          <text class="chassis-btn-icon">↓</text><text>后退</text>
+        </button>
+      </view>
+      <view class="chassis-turn-row">
+        <button class="chassis-btn turn {{chassisMotion == 'turnLeft' ? 'active' : ''}} {{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked ? 'disabled' : ''}}" disabled="{{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked}}" data-motion="turnLeft" bindtouchstart="startChassisMove" bindtouchend="stopChassisMove" bindtouchcancel="stopChassisMove" bindmousedown="startChassisMove" bindmouseup="stopChassisMove" bindmouseleave="stopChassisMove">
+          <text class="chassis-btn-icon">↺</text><text>左转</text>
+        </button>
+        <button class="chassis-btn turn {{chassisMotion == 'turnRight' ? 'active' : ''}} {{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked ? 'disabled' : ''}}" disabled="{{!selectedDevice || !selectedDevice.online || chassisEmergencyLocked}}" data-motion="turnRight" bindtouchstart="startChassisMove" bindtouchend="stopChassisMove" bindtouchcancel="stopChassisMove" bindmousedown="startChassisMove" bindmouseup="stopChassisMove" bindmouseleave="stopChassisMove">
+          <text class="chassis-btn-icon">↻</text><text>右转</text>
+        </button>
+      </view>
+    </view>
+  </view>
+
   <view wx:if="{{selectedScope == 'single'}}" class="panel single-map-panel">
     <view class="section-title single-map-title">
       <view class="mode-title-left">
@@ -182,7 +229,7 @@
 
 
   <view wx:if="{{showDevicePicker}}" class="sheet-mask" bindtap="closeDevicePicker"></view>
-  <view wx:if="{{showDevicePicker}}" class="bottom-sheet control-device-sheet">
+  <view wx:if="{{showDevicePicker}}" class="bottom-sheet control-device-sheet" bindtouchstart="onDevicePickerTouchStart" bindtouchmove="onDevicePickerTouchMove" bindtouchend="onDevicePickerTouchEnd">
     <view class="device-picker-head">
       <view class="device-picker-title">
         <image class="ui-icon-lg" src="/assets/icons/pages/control/single-device.svg" mode="aspectFit"></image>
@@ -191,16 +238,16 @@
           <text class="picker-subtitle">选择要查看的设备，实时掌握设备状态</text>
         </view>
       </view>
-      <view class="picker-filter-entry">
-        <image class="ui-icon-sm" src="/assets/icons/pages/devices/filter.svg" mode="aspectFit"></image>
-        <text>筛选</text>
+      <view class="picker-actions">
+        <button class="picker-filter-entry {{showDeviceFilterPanel ? 'active' : ''}}" bindtap="toggleDeviceFilterPanel">
+          <image class="ui-icon-sm" src="/assets/icons/pages/devices/filter.svg" mode="aspectFit"></image>
+          <text>筛选</text>
+        </button>
+        <text class="picker-swipe-tip">右滑返回</text>
       </view>
-      <button class="close-btn picker-close" bindtap="closeDevicePicker">
-        <image class="ui-icon" src="/assets/icons/pages/index/x.svg" mode="aspectFit"></image>
-      </button>
     </view>
 
-    <view class="device-filter-tabs">
+    <view wx:if="{{showDeviceFilterPanel}}" class="device-filter-tabs">
       <button wx:for="{{deviceFilters}}" wx:key="key" class="device-filter-chip {{deviceFilter == item.key ? 'active' : ''}} filter-{{item.key}}" bindtap="selectDeviceFilter" data-key="{{item.key}}">
         <text>{{item.label}}</text>
       </button>

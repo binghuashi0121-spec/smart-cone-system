@@ -323,6 +323,29 @@ function buildControlCommand(uiState) {
   const state = uiState || {}
   if (state.command) return String(state.command)
   const commands = []
+  if (state.chassisStop) {
+    commands.push('CHASSIS_STOP')
+  }
+  if (state.chassisMotion) {
+    const directionMap = {
+      forward: 'FORWARD',
+      backward: 'BACKWARD',
+      left: 'LEFT',
+      right: 'RIGHT',
+      turnLeft: 'TURN_LEFT',
+      turnRight: 'TURN_RIGHT'
+    }
+    const speedMap = {
+      low: 'LOW',
+      medium: 'MEDIUM',
+      high: 'HIGH'
+    }
+    const direction = directionMap[state.chassisMotion]
+    if (direction) {
+      const speed = speedMap[state.chassisSpeed] || speedMap.low
+      commands.push('CHASSIS_MOVE=' + direction + ',' + speed)
+    }
+  }
   if (Object.prototype.hasOwnProperty.call(state, 'ledOn')) {
     commands.push(state.ledOn ? 'RELAY_ON' : 'RELAY_OFF')
   }
@@ -348,7 +371,9 @@ function stateToUi(state) {
   return {
     ledOn: value.RELAY ? value.RELAY === 'ON' : undefined,
     soundOn: value.VOICE_REPEAT ? value.VOICE_REPEAT === 'ON' : undefined,
-    voiceInterval: value.VOICE_INTERVAL ? Number(value.VOICE_INTERVAL) : undefined
+    voiceInterval: value.VOICE_INTERVAL ? Number(value.VOICE_INTERVAL) : undefined,
+    chassisMotion: value.CHASSIS,
+    chassisSpeed: value.CHASSIS_SPEED
   }
 }
 

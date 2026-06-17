@@ -22,6 +22,39 @@ const modeToneClasses = {
   silent: 'neutral'
 }
 
+const chassisMotionLabels = {
+  stop: '待机',
+  stopping: '停止中',
+  emergency: '急停',
+  forward: '前进',
+  backward: '后退',
+  left: '左移',
+  right: '右移',
+  turnLeft: '左转',
+  turnRight: '右转'
+}
+
+const chassisMotionCommandMap = {
+  forward: 'FORWARD',
+  backward: 'BACKWARD',
+  left: 'LEFT',
+  right: 'RIGHT',
+  turnLeft: 'TURN_LEFT',
+  turnRight: 'TURN_RIGHT'
+}
+
+const chassisSpeedCommandMap = {
+  low: 'LOW',
+  medium: 'MEDIUM',
+  high: 'HIGH'
+}
+
+const chassisSpeedLabels = {
+  low: '低速',
+  medium: '中速',
+  high: '高速'
+}
+
 function modeMeta(key) {
   return {
     key,
@@ -139,6 +172,21 @@ function applyBleUiState(page, uiState) {
   const next = {}
   if (typeof uiState.ledOn === 'boolean') next.ledOn = uiState.ledOn
   if (typeof uiState.soundOn === 'boolean') next.soundOn = uiState.soundOn
+  if (uiState.chassisSpeed) next.chassisSpeed = String(uiState.chassisSpeed).toLowerCase()
+  if (uiState.chassisMotion) {
+    const commandToMotion = {
+      FORWARD: 'forward',
+      BACKWARD: 'backward',
+      LEFT: 'left',
+      RIGHT: 'right',
+      TURN_LEFT: 'turnLeft',
+      TURN_RIGHT: 'turnRight',
+      STOP: 'stop'
+    }
+    const motion = commandToMotion[String(uiState.chassisMotion).toUpperCase()] || 'stop'
+    next.chassisMotion = motion
+    next.chassisMotionLabel = chassisMotionLabels[motion] || chassisMotionLabels.stop
+  }
   if (uiState.voiceInterval) {
     if (uiState.voiceInterval <= 3000) next.flashRate = 'fast'
     else if (uiState.voiceInterval >= 8000) next.flashRate = 'slow'
@@ -176,6 +224,12 @@ Page({
     strobeOn: true,
     soundOn: true,
     volume: 70,
+    chassisSpeed: 'low',
+    chassisMotion: 'stop',
+    chassisMotionLabel: chassisMotionLabels.stop,
+    chassisBusy: false,
+    chassisEmergencyLocked: false,
+    lastChassisCommand: '',
     soundTypes: ['警笛声', '蜂鸣声', '语音提示', '短促警报'],
     soundIndex: 0,
     noiseReduce: true,
@@ -391,6 +445,134 @@ Page({
 
   onNoiseChange(e) {
     this.setData({ noiseReduce: e.detail.value })
+  },
+
+  selectChassisSpeed(e) {
+    const speed = e.currentTarget.dataset.speed
+    if (!chassisSpeedCommandMap[speed] || speed === this.data.chassisSpeed) return
+    this.setData({
+      chassisSpeed: speed,
+      feedback: '底盘速度已切换为' + chassisSpeedLabels[speed],
+      feedbackSub: this.data.chassisMotion === 'stop' ? '当前底盘待机' : '松手后下次移动生效'
+    })
+  },
+
+  startChassisMove(e) {
+    const motion = e.currentTarget.dataset.motion
+    const direction = chassisMotionCommandMap[motion]
+    if (!direction) return
+    if (this.data.chassisEmergencyLocked) return
+    if (this.data.selectedDevice && !this.data.selectedDevice.online) return
+    if (this.data.chassisMotion === motion && this.data.lastChassisCommand === motion) return
+    if (this.data.lastChassisCommand && this.data.lastChassisCommand !== motion) return
+
+    const speed = chassisSpeedCommandMap[this.data.chassisSpeed] || chassisSpeedCommandMap.low
+    const command = deviceData.buildControlCommand({
+      chassisMotion: motion,
+      chassisSpeed: this.data.chassisSpeed
+    })
+    const commandText = Array.isArray(command) ? command.join(' / ') : command
+    const deviceOnline = this.data.selectedDevice && this.data.selectedDevice.online
+
+    this.setData({
+      chassisBusy: true,
+      chassisMotion: motion,
+      chassisMotionLabel: chassisMotionLabels[motion] || chassisMotionLabels.stop,
+      chassisEmergencyLocked: false,
+      lastChassisCommand: motion
+    })
+
+    if (!deviceOnline || !canWriteBle()) {
+      this.setData({
+        chassisBusy: false,
+        feedback: '当前未连接 BLE，底盘命令未实际下发',
+        feedbackSub: commandText
+      })
+      return
+    }
+
+    deviceData.writeControlCommand(command, bleWriteDeviceId(this.data.selectedDeviceId)).then(() => {
+      if (this.data.chassisMotion !== motion || this.data.lastChassisCommand !== motion) return
+      this.setData({
+        chassisBusy: false,
+        feedback: '已下发底盘' + (chassisMotionLabels[motion] || '') + '命令',
+        feedbackSub: '方向 ' + direction + ' / 速度 ' + speed
+      })
+    }).catch(() => {
+      if (this.data.chassisMotion !== motion || this.data.lastChassisCommand !== motion) return
+      this.setData({
+        chassisBusy: false,
+        feedback: 'BLE 底盘命令下发失败',
+        feedbackSub: '请确认设备仍在连接范围内，必要时点击急停'
+      })
+      wx.showToast({ title: '底盘命令下发失败', icon: 'none' })
+    })
+  },
+
+  stopChassisMove() {
+    if (this.data.chassisEmergencyLocked) return
+    if (this.data.chassisMotion === 'stop' && !this.data.lastChassisCommand) return
+    this.sendChassisStop({ normalRelease: true })
+  },
+
+  sendChassisStop(options) {
+    if (this.data.chassisEmergencyLocked) {
+      this.setData({
+        chassisBusy: false,
+        chassisEmergencyLocked: false,
+        chassisMotion: 'stop',
+        chassisMotionLabel: chassisMotionLabels.stop,
+        lastChassisCommand: '',
+        feedback: '已解除底盘急停锁定',
+        feedbackSub: '底盘保持待机，按住方向键可重新移动'
+      })
+      return
+    }
+
+    const command = deviceData.buildControlCommand({ chassisStop: true })
+    const commandText = Array.isArray(command) ? command.join(' / ') : command
+    const deviceOnline = this.data.selectedDevice && this.data.selectedDevice.online
+    const emergencyLock = !(options && options.normalRelease)
+
+    this.setData({
+      chassisBusy: true,
+      chassisEmergencyLocked: emergencyLock,
+      chassisMotion: emergencyLock ? 'emergency' : 'stopping',
+      chassisMotionLabel: emergencyLock ? chassisMotionLabels.emergency : chassisMotionLabels.stopping,
+      lastChassisCommand: ''
+    })
+
+    const finishLocalStop = feedback => {
+      this.setData({
+        chassisBusy: false,
+        chassisEmergencyLocked: emergencyLock,
+        chassisMotion: emergencyLock ? 'emergency' : 'stop',
+        chassisMotionLabel: emergencyLock ? chassisMotionLabels.emergency : chassisMotionLabels.stop,
+        lastChassisCommand: '',
+        feedback,
+        feedbackSub: commandText
+      })
+    }
+
+    if (!deviceOnline || !canWriteBle()) {
+      finishLocalStop(emergencyLock ? '当前未连接 BLE，急停命令未实际下发' : '当前未连接 BLE，底盘停止命令未实际下发')
+      return
+    }
+
+    deviceData.writeControlCommand(command, bleWriteDeviceId(this.data.selectedDeviceId)).then(() => {
+      finishLocalStop(emergencyLock ? '已下发底盘急停命令' : '已下发底盘停止命令')
+    }).catch(() => {
+      this.setData({
+        chassisBusy: false,
+        chassisEmergencyLocked: emergencyLock,
+        chassisMotion: emergencyLock ? 'emergency' : 'stop',
+        chassisMotionLabel: emergencyLock ? chassisMotionLabels.emergency : chassisMotionLabels.stop,
+        lastChassisCommand: '',
+        feedback: emergencyLock ? 'BLE 底盘急停下发失败' : 'BLE 底盘停止下发失败',
+        feedbackSub: '请确认设备连接状态'
+      })
+      wx.showToast({ title: emergencyLock ? '底盘急停下发失败' : '底盘停止下发失败', icon: 'none' })
+    })
   },
 
   sendCommand() {

@@ -30,6 +30,7 @@
 #include "esp_log.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -49,6 +50,27 @@ static void gatts_profile_a_event_handler(esp_gatts_cb_event_t event, esp_gatt_i
 #define TEST_DEVICE_NAME            "ESP_GPS_BLE"
 #define TEST_FW_VERSION             "1.0.0"
 #define DEFAULT_BATTERY_PERCENT     85
+
+// Chassis motor GPIO/PWM pins are disabled by default because the actual board
+// wiring is not defined in this repository. Set CHASSIS_MOTOR_ENABLE to 1 and
+// fill the pin macros below when connecting a real mecanum chassis driver.
+#define CHASSIS_MOTOR_ENABLE        0
+#define CHASSIS_PWM_FREQ_HZ         1000
+#define CHASSIS_PWM_RESOLUTION      LEDC_TIMER_10_BIT
+#define CHASSIS_PWM_MAX_DUTY        1023
+
+#define CHASSIS_LF_IN1_PIN          (-1)
+#define CHASSIS_LF_IN2_PIN          (-1)
+#define CHASSIS_LF_PWM_PIN          (-1)
+#define CHASSIS_RF_IN1_PIN          (-1)
+#define CHASSIS_RF_IN2_PIN          (-1)
+#define CHASSIS_RF_PWM_PIN          (-1)
+#define CHASSIS_LR_IN1_PIN          (-1)
+#define CHASSIS_LR_IN2_PIN          (-1)
+#define CHASSIS_LR_PWM_PIN          (-1)
+#define CHASSIS_RR_IN1_PIN          (-1)
+#define CHASSIS_RR_IN2_PIN          (-1)
+#define CHASSIS_RR_PWM_PIN          (-1)
 #define TEST_MANUFACTURER_DATA_LEN  17
 
 #define GATTS_DEMO_CHAR_VAL_LEN_MAX 0x40
@@ -177,6 +199,162 @@ static int read_battery_percent(void)
 static bool relay_on = false;
 static bool voice_repeat_on = false;
 static int voice_interval_ms = 3000;
+static char chassis_motion[16] = "STOP";
+static char chassis_speed[8] = "LOW";
+
+#if CHASSIS_MOTOR_ENABLE
+static bool chassis_motor_ready = false;
+
+typedef struct {
+    int in1_pin;
+    int in2_pin;
+    int pwm_pin;
+    ledc_channel_t channel;
+} chassis_wheel_t;
+
+static const chassis_wheel_t chassis_wheels[4] = {
+    { CHASSIS_LF_IN1_PIN, CHASSIS_LF_IN2_PIN, CHASSIS_LF_PWM_PIN, LEDC_CHANNEL_0 },
+    { CHASSIS_RF_IN1_PIN, CHASSIS_RF_IN2_PIN, CHASSIS_RF_PWM_PIN, LEDC_CHANNEL_1 },
+    { CHASSIS_LR_IN1_PIN, CHASSIS_LR_IN2_PIN, CHASSIS_LR_PWM_PIN, LEDC_CHANNEL_2 },
+    { CHASSIS_RR_IN1_PIN, CHASSIS_RR_IN2_PIN, CHASSIS_RR_PWM_PIN, LEDC_CHANNEL_3 },
+};
+#endif
+
+static bool chassis_is_valid_motion(const char *motion)
+{
+    return motion &&
+           (strcmp(motion, "FORWARD") == 0 ||
+            strcmp(motion, "BACKWARD") == 0 ||
+            strcmp(motion, "LEFT") == 0 ||
+            strcmp(motion, "RIGHT") == 0 ||
+            strcmp(motion, "TURN_LEFT") == 0 ||
+            strcmp(motion, "TURN_RIGHT") == 0);
+}
+
+static bool chassis_is_valid_speed(const char *speed)
+{
+    return speed &&
+           (strcmp(speed, "LOW") == 0 ||
+            strcmp(speed, "MEDIUM") == 0 ||
+            strcmp(speed, "HIGH") == 0);
+}
+
+static int chassis_speed_to_duty_percent(const char *speed)
+{
+    if (strcmp(speed, "HIGH") == 0) {
+        return 85;
+    }
+    if (strcmp(speed, "MEDIUM") == 0) {
+        return 60;
+    }
+    return 35;
+}
+
+static void chassis_motor_init(void)
+{
+#if CHASSIS_MOTOR_ENABLE
+    ledc_timer_config_t timer_config = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = CHASSIS_PWM_RESOLUTION,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = CHASSIS_PWM_FREQ_HZ,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer_config));
+
+    for (int i = 0; i < 4; i++) {
+        const chassis_wheel_t *wheel = &chassis_wheels[i];
+        if (wheel->in1_pin < 0 || wheel->in2_pin < 0 || wheel->pwm_pin < 0) {
+            ESP_LOGE(GATTS_TAG, "Chassis motor pins are not configured; keep CHASSIS_MOTOR_ENABLE=0 or fill all pin macros");
+            return;
+        }
+        gpio_config_t io_conf = {
+            .pin_bit_mask = (1ULL << wheel->in1_pin) | (1ULL << wheel->in2_pin),
+            .mode = GPIO_MODE_OUTPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        ESP_ERROR_CHECK(gpio_config(&io_conf));
+
+        ledc_channel_config_t channel_config = {
+            .gpio_num = wheel->pwm_pin,
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .channel = wheel->channel,
+            .intr_type = LEDC_INTR_DISABLE,
+            .timer_sel = LEDC_TIMER_0,
+            .duty = 0,
+            .hpoint = 0,
+        };
+        ESP_ERROR_CHECK(ledc_channel_config(&channel_config));
+    }
+    chassis_motor_ready = true;
+#else
+    ESP_LOGW(GATTS_TAG, "Chassis motor GPIO/PWM output is disabled; BLE commands update protocol state only");
+#endif
+}
+
+static void chassis_set_wheel(int wheel_index, int direction, int duty_percent)
+{
+#if CHASSIS_MOTOR_ENABLE
+    if (!chassis_motor_ready || wheel_index < 0 || wheel_index >= 4) {
+        return;
+    }
+    const chassis_wheel_t *wheel = &chassis_wheels[wheel_index];
+    uint32_t duty = direction == 0 ? 0 : (CHASSIS_PWM_MAX_DUTY * duty_percent / 100);
+    gpio_set_level(wheel->in1_pin, direction > 0 ? 1 : 0);
+    gpio_set_level(wheel->in2_pin, direction < 0 ? 1 : 0);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, wheel->channel, duty);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, wheel->channel);
+#else
+    (void)wheel_index;
+    (void)direction;
+    (void)duty_percent;
+#endif
+}
+
+static void chassis_apply_wheels(int lf, int rf, int lr, int rr, int duty_percent)
+{
+    chassis_set_wheel(0, lf, duty_percent);
+    chassis_set_wheel(1, rf, duty_percent);
+    chassis_set_wheel(2, lr, duty_percent);
+    chassis_set_wheel(3, rr, duty_percent);
+}
+
+static void chassis_stop(void)
+{
+    strncpy(chassis_motion, "STOP", sizeof(chassis_motion) - 1);
+    chassis_motion[sizeof(chassis_motion) - 1] = 0;
+    chassis_apply_wheels(0, 0, 0, 0, 0);
+}
+
+static bool chassis_apply_motion(const char *motion, const char *speed)
+{
+    if (!chassis_is_valid_motion(motion) || !chassis_is_valid_speed(speed)) {
+        return false;
+    }
+
+    strncpy(chassis_motion, motion, sizeof(chassis_motion) - 1);
+    chassis_motion[sizeof(chassis_motion) - 1] = 0;
+    strncpy(chassis_speed, speed, sizeof(chassis_speed) - 1);
+    chassis_speed[sizeof(chassis_speed) - 1] = 0;
+
+    const int duty_percent = chassis_speed_to_duty_percent(speed);
+    if (strcmp(motion, "FORWARD") == 0) {
+        chassis_apply_wheels(1, 1, 1, 1, duty_percent);
+    } else if (strcmp(motion, "BACKWARD") == 0) {
+        chassis_apply_wheels(-1, -1, -1, -1, duty_percent);
+    } else if (strcmp(motion, "LEFT") == 0) {
+        chassis_apply_wheels(-1, 1, 1, -1, duty_percent);
+    } else if (strcmp(motion, "RIGHT") == 0) {
+        chassis_apply_wheels(1, -1, -1, 1, duty_percent);
+    } else if (strcmp(motion, "TURN_LEFT") == 0) {
+        chassis_apply_wheels(-1, 1, -1, 1, duty_percent);
+    } else if (strcmp(motion, "TURN_RIGHT") == 0) {
+        chassis_apply_wheels(1, -1, 1, -1, duty_percent);
+    }
+    return true;
+}
 
 static void send_protocol_notify(const char *message)
 {
@@ -193,15 +371,17 @@ static void send_protocol_notify(const char *message)
 
 static void build_state_message(char *buffer, size_t buffer_len)
 {
-    snprintf(buffer, buffer_len, "STATE|RELAY=%s|VOICE_REPEAT=%s|VOICE_INTERVAL=%d",
+    snprintf(buffer, buffer_len, "STATE|RELAY=%s|VOICE_REPEAT=%s|VOICE_INTERVAL=%d|CHASSIS=%s|CHASSIS_SPEED=%s",
              relay_on ? "ON" : "OFF",
              voice_repeat_on ? "ON" : "OFF",
-             voice_interval_ms);
+             voice_interval_ms,
+             chassis_motion,
+             chassis_speed);
 }
 
 static void send_state_notify(void)
 {
-    char state[96];
+    char state[160];
     build_state_message(state, sizeof(state));
     send_protocol_notify(state);
 }
@@ -245,6 +425,25 @@ static void handle_protocol_command(char *command)
         }
         voice_interval_ms = interval;
         send_protocol_notify("ACK|VOICE_INTERVAL|OK");
+        send_state_notify();
+    } else if (strncmp(command, "CHASSIS_MOVE=", 13) == 0) {
+        char *motion = command + 13;
+        char *speed = strchr(motion, ',');
+        if (!speed) {
+            send_protocol_notify("ERR|CHASSIS_MOVE|INVALID_PARAM");
+            return;
+        }
+        *speed = 0;
+        speed += 1;
+        if (!chassis_apply_motion(motion, speed)) {
+            send_protocol_notify("ERR|CHASSIS_MOVE|INVALID_PARAM");
+            return;
+        }
+        send_protocol_notify("ACK|CHASSIS_MOVE|OK");
+        send_state_notify();
+    } else if (strcmp(command, "CHASSIS_STOP") == 0) {
+        chassis_stop();
+        send_protocol_notify("ACK|CHASSIS_STOP|OK");
         send_state_notify();
     } else {
         send_protocol_notify("ERR|UNKNOWN_CMD");
@@ -492,7 +691,7 @@ static void gatts_profile_a_event_handler(esp_gatts_cb_event_t event, esp_gatt_i
         memset(&rsp, 0, sizeof(esp_gatt_rsp_t));
         rsp.attr_value.handle = param->read.handle;
         if (param->read.handle == gps_char_handle) {
-            char state[96];
+            char state[160];
             build_state_message(state, sizeof(state));
             rsp.attr_value.len = strlen(state);
             memcpy(rsp.attr_value.value, state, rsp.attr_value.len);
@@ -707,6 +906,9 @@ void app_main(void)
     if (local_mtu_ret){
         ESP_LOGE(GATTS_TAG, "set local  MTU failed, error code = %x", local_mtu_ret);
     }
+
+    // Initialize optional chassis motor GPIO/PWM output.
+    chassis_motor_init();
 
     // Initialize GPS UART
     gps_uart_init();
