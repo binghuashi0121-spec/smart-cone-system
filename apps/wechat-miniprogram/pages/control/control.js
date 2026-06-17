@@ -147,6 +147,14 @@ function applyBleUiState(page, uiState) {
   if (Object.keys(next).length) page.setData(next)
 }
 
+function buildCurrentBleCommand(data) {
+  return deviceData.buildControlCommand({
+    ledOn: data.ledOn,
+    soundOn: data.soundOn,
+    flashRate: data.flashRate
+  })
+}
+
 Page({
   data: {
     currentPage: 'control',
@@ -317,8 +325,37 @@ Page({
     wx.showToast({ title: '已切换至' + mode.title, icon: 'none' })
   },
 
+  syncCurrentBleCommand(triggerText) {
+    const selectedMode = this.data.selectedMode
+    const command = buildCurrentBleCommand(this.data)
+    if (canWriteBle()) {
+      return deviceData.writeControlCommand(command, bleWriteDeviceId(this.data.selectedDeviceId)).then(() => {
+        getApp().globalData.warningMode = selectedMode
+        wx.setStorageSync('warningMode', selectedMode)
+        this.setData({
+          feedback: triggerText || (this.data.selectedScope === 'single' ? '已自动同步单设备指令' : '已自动同步控制指令'),
+          feedbackSub: command.join(' / ')
+        })
+      }).catch(() => {
+        this.setData({
+          feedback: 'BLE 指令自动下发失败',
+          feedbackSub: '请确认设备仍在连接范围内后重试'
+        })
+        wx.showToast({ title: 'BLE 自动下发失败', icon: 'none' })
+      })
+    }
+    this.setData({
+      feedback: '当前未连接 BLE，设置仅保留在页面',
+      feedbackSub: command.join(' / ')
+    })
+    return Promise.resolve()
+  },
+
   onLedChange(e) {
-    this.setData({ ledOn: e.detail.value })
+    const ledOn = e.detail.value
+    this.setData({ ledOn }, () => {
+      this.syncCurrentBleCommand(ledOn ? '已自动开启灯光' : '已自动关闭灯光')
+    })
   },
 
   onBrightness(e) {
@@ -326,7 +363,11 @@ Page({
   },
 
   selectFlash(e) {
-    this.setData({ flashRate: e.currentTarget.dataset.rate })
+    const flashRate = e.currentTarget.dataset.rate
+    if (flashRate === this.data.flashRate) return
+    this.setData({ flashRate }, () => {
+      this.syncCurrentBleCommand('已自动同步闪烁频率')
+    })
   },
 
   onStrobeChange(e) {
@@ -334,7 +375,10 @@ Page({
   },
 
   onSoundChange(e) {
-    this.setData({ soundOn: e.detail.value })
+    const soundOn = e.detail.value
+    this.setData({ soundOn }, () => {
+      this.syncCurrentBleCommand(soundOn ? '已自动开启声音播报' : '已自动关闭声音播报')
+    })
   },
 
   onVolume(e) {
@@ -350,37 +394,7 @@ Page({
   },
 
   sendCommand() {
-    const selectedMode = this.data.selectedMode
-    const command = deviceData.buildControlCommand({
-      ledOn: this.data.ledOn,
-      soundOn: this.data.soundOn,
-      flashRate: this.data.flashRate
-    })
-    if (canWriteBle()) {
-      deviceData.writeControlCommand(command, bleWriteDeviceId(this.data.selectedDeviceId)).then(() => {
-        getApp().globalData.warningMode = selectedMode
-        wx.setStorageSync('warningMode', selectedMode)
-        this.setData({
-          feedback: this.data.selectedScope === 'single' ? '已向' + this.data.selectedDeviceId + '下发单设备指令' : '已通过 BLE 下发控制指令',
-          feedbackSub: command.join(' / ')
-        })
-        wx.showToast({ title: '控制指令已下发', icon: 'success' })
-      }).catch(() => {
-        this.setData({
-          feedback: 'BLE 指令下发失败',
-          feedbackSub: '请确认设备仍在连接范围内后重试'
-        })
-        wx.showToast({ title: 'BLE 指令下发失败', icon: 'none' })
-      })
-      return
-    }
-    getApp().globalData.warningMode = selectedMode
-    wx.setStorageSync('warningMode', selectedMode)
-    this.setData({
-      feedback: this.data.selectedScope === 'single' ? '未连接 BLE，已保留当前单设备设置' : '未连接 BLE，已保留当前控制设置',
-      feedbackSub: command.join(' / ')
-    })
-    wx.showToast({ title: '当前未连接 BLE', icon: 'none' })
+    return this.syncCurrentBleCommand(this.data.selectedScope === 'single' ? '已手动同步单设备指令' : '已手动同步控制指令')
   },
 
   viewFeedback() {

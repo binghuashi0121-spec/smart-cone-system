@@ -166,14 +166,15 @@ Page({
           wx.redirectTo({ url: '/pages/index/index' })
         }, 500)
       }
-    }).catch(() => {
+    }).catch(error => {
+      const reason = (error && error.message) || '请检查设备状态后重新绑定'
       this.setData({
         binding: false,
         bindStep: 2,
         statusText: '绑定失败',
-        statusSub: '请检查设备状态后重新绑定'
+        statusSub: reason
       })
-      wx.showToast({ title: '绑定失败，请重试', icon: 'none' })
+      wx.showToast({ title: reason, icon: 'none' })
     })
   }
 })

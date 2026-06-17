@@ -81,8 +81,8 @@
       </view>
 
       <view class="identity-block">
-        <text class="device-id">{{item.id}}</text>
-        <text class="device-area">{{item.groupArea}}</text>
+        <text class="device-id">{{item.displayName}}</text>
+        <text class="device-area">{{item.showAlias ? ('设备编号 ' + item.id + ' · ' + item.groupArea) : item.groupArea}}</text>
       </view>
 
       <view class="state-block {{item.stateClass}}">

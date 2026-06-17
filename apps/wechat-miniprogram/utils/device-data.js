@@ -21,7 +21,8 @@ const bleState = {
   lastAck: null,
   lastError: null,
   lastMessage: null,
-  stateWaiters: []
+  stateWaiters: [],
+  ackWaiters: []
 }
 
 const bluetoothMockDevices = [
@@ -169,6 +170,19 @@ function parseKeyValuePayload(parts) {
   return payload
 }
 
+function normalizeCommandKey(command) {
+  return String(command || '').trim().split(/[=:]/)[0]
+}
+
+function parseLegacyGpsPayload(value) {
+  const match = String(value || '').match(/^LAT:([+-]?\d+(?:\.\d+)?),LON:([+-]?\d+(?:\.\d+)?)$/i)
+  if (!match) return null
+  const lat = Number(match[1])
+  const lon = Number(match[2])
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null
+  return { lat, lon, fix: 'A' }
+}
+
 function parseBleMessage(text) {
   const value = String(text || '').trim()
   if (!value) return { type: 'EMPTY', raw: value }
@@ -204,6 +218,10 @@ function parseBleMessage(text) {
       reason: parts[2] || ''
     }
   }
+  const legacyGps = parseLegacyGpsPayload(value)
+  if (legacyGps) {
+    return { type: 'GPS_JSON', raw: value, payload: legacyGps }
+  }
   return { type: 'UNKNOWN', raw: value }
 }
 
@@ -215,6 +233,7 @@ function saveProtocolMessage(deviceId, message) {
   if (message.type === 'ACK') {
     bleState.lastAck = message
     globalData.bleLastAck = message
+    resolveAckWaiters(message)
   } else if (message.type === 'ERR') {
     bleState.lastError = message
     globalData.bleLastError = message
@@ -247,6 +266,20 @@ function resolveStateWaiters(message) {
   })
 }
 
+function resolveAckWaiters(message) {
+  const command = normalizeCommandKey(message && message.command)
+  const matched = []
+  bleState.ackWaiters = bleState.ackWaiters.filter(item => {
+    if (item.command !== command) return true
+    matched.push(item)
+    return false
+  })
+  matched.forEach(item => {
+    clearTimeout(item.timer)
+    item.resolve(message)
+  })
+}
+
 function waitForState(timeout) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -255,6 +288,35 @@ function waitForState(timeout) {
     }, timeout || bluetoothConfig.stateWaitTimeout)
     bleState.stateWaiters.push({ resolve, reject, timer })
   })
+}
+
+function waitForAck(command, timeout) {
+  return new Promise((resolve, reject) => {
+    const item = {
+      command: normalizeCommandKey(command),
+      resolve,
+      timer: setTimeout(() => {
+        bleState.ackWaiters = bleState.ackWaiters.filter(waiter => waiter.resolve !== resolve)
+        reject(new Error('BLE ACK timeout: ' + command))
+      }, timeout || bluetoothConfig.stateWaitTimeout)
+    }
+    bleState.ackWaiters.push(item)
+  })
+}
+
+function requestStateWithRetry(deviceId, maxAttempts = 2) {
+  const run = attempt => {
+    const statePromise = waitForState(bluetoothConfig.stateWaitTimeout)
+    return wait(350)
+      .then(() => writeControlCommand('GET_STATE', deviceId))
+      .then(() => statePromise)
+      .catch(error => {
+        if (attempt + 1 >= maxAttempts) throw error
+        console.warn('[BLE] GET_STATE retry', attempt + 1, error && error.message)
+        return wait(400).then(() => run(attempt + 1))
+      })
+  }
+  return run(0)
 }
 
 function buildControlCommand(uiState) {
@@ -297,6 +359,7 @@ function setupBleListeners() {
       if (!res || normalizeUuid(res.characteristicId) !== normalizeUuid(bleState.notifyCharacteristicId)) return
       try {
         const text = ab2str(res.value)
+        console.log('[BLE RX]', text)
         const message = parseBleMessage(text)
         if (message.type === 'GPS_JSON') {
           saveGpsData(res.deviceId || bleState.connectedDeviceId, message.payload)
@@ -328,8 +391,41 @@ function getBluetoothConfig() {
   return { ...bluetoothConfig }
 }
 
+function getBoundBleDevice() {
+  const globalData = getGlobalData()
+  const realtimeMap = globalData && globalData.deviceGpsData ? globalData.deviceGpsData : {}
+  const lastBoundDevice = typeof wx !== 'undefined' && typeof wx.getStorageSync === 'function'
+    ? (wx.getStorageSync('lastBoundDevice') || {})
+    : {}
+  const deviceId = bleState.connectedDeviceId || lastBoundDevice.deviceId || Object.keys(realtimeMap)[0] || ''
+  const realtime = deviceId ? (realtimeMap[deviceId] || {}) : {}
+  const name = realtime.name || bleState.connectedDeviceName || lastBoundDevice.name || ''
+  if (!deviceId && !name) return null
+
+  const suffix = String(name || '').match(/(\d{1,2})$/)
+  const fallback = mock.cones[0]
+  const mappedId = suffix ? ('C' + suffix[1].padStart(2, '0').slice(-2)) : fallback.id
+  const base = mock.cones.find(item => item.id === mappedId) || fallback
+
+  return {
+    ...base,
+    id: base.id,
+    deviceId: deviceId || base.id,
+    name,
+    displayName: name || base.id,
+    online: typeof realtime.online === 'boolean' ? realtime.online : !!(globalData && globalData.bleConnected),
+    battery: typeof realtime.bat === 'number' ? realtime.bat : base.battery,
+    signal: deviceId ? 5 : base.signal,
+    status: typeof realtime.online === 'boolean' && !realtime.online ? 'offline' : 'normal'
+  }
+}
+
 function getDevices() {
-  return cloneList(mock.cones)
+  const boundDevice = getBoundBleDevice()
+  if (!boundDevice) return cloneList(mock.cones).map(item => ({ ...item, displayName: item.id }))
+  return cloneList(mock.cones).map(item => item.id === boundDevice.id
+    ? boundDevice
+    : { ...item, displayName: item.id })
 }
 
 function scanBluetoothDevices() {
@@ -428,11 +524,7 @@ function connectRealBluetoothDevice(device) {
         state: true
       })
     })
-    .then(() => {
-      const statePromise = waitForState(bluetoothConfig.stateWaitTimeout)
-      return writeControlCommand('GET_STATE', target.deviceId)
-        .then(() => statePromise)
-    })
+    .then(() => requestStateWithRetry(target.deviceId))
     .then(() => {
       const globalData = ensureGlobalBleStore()
       const bindResult = {
@@ -471,6 +563,7 @@ function writeBleCommand(command, deviceId) {
     return Promise.reject(new Error('BLE device is not connected'))
   }
   const payload = typeof command === 'string' ? command : String(command)
+  console.log('[BLE TX]', payload)
   return wxPromise('writeBLECharacteristicValue', {
     deviceId: targetDeviceId,
     serviceId: bleState.serviceId,
@@ -483,7 +576,11 @@ function writeControlCommand(command, deviceId) {
   const commands = Array.isArray(command) ? command : buildControlCommand(command)
   const queue = Array.isArray(commands) ? commands : [commands]
   return queue.reduce((promise, item) => {
-    return promise.then(results => writeBleCommand(item, deviceId).then(result => results.concat(result)))
+    return promise.then(results => {
+      const replyPromise = normalizeCommandKey(item) === 'GET_STATE' ? waitForState(bluetoothConfig.stateWaitTimeout) : waitForAck(item, bluetoothConfig.stateWaitTimeout)
+      return writeBleCommand(item, deviceId)
+        .then(result => replyPromise.then(reply => results.concat({ ...result, reply })))
+    })
   }, Promise.resolve([])).then(results => ({
     success: true,
     deviceId: deviceId || bleState.connectedDeviceId,

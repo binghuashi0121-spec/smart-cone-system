@@ -115,6 +115,8 @@ function deviceSummary(item, expandedDeviceId) {
   return {
     ...item,
     ...meta,
+    displayName: item.displayName || item.name || item.id,
+    showAlias: !!((item.displayName || item.name) && (item.displayName || item.name) !== item.id),
     tone,
     statusBucket: statusBucket(tone),
     groupArea: item.group + ' · ' + item.area,
@@ -135,6 +137,7 @@ function applyDeviceFilters(devices, keyword, statusFilter, groupFilter, sortMod
   let result = devices.filter(item => {
     const matchedKeyword = !query ||
       item.id.toLowerCase().indexOf(query) > -1 ||
+      String(item.displayName || item.name || '').toLowerCase().indexOf(query) > -1 ||
       item.area.toLowerCase().indexOf(query) > -1 ||
       item.groupArea.toLowerCase().indexOf(query) > -1
     const matchedStatus = statusFilter === 'all' || item.statusBucket === statusFilter

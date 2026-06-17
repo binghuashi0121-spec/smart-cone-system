@@ -180,11 +180,6 @@
     <button class="detail-link" bindtap="viewFeedback">查看详情 ›</button>
   </view>
 
-  <button class="primary-btn send-btn" bindtap="sendCommand">
-    <image class="ui-icon" src="/assets/icons/pages/control/send-command.svg" mode="aspectFit"></image>
-    <text class="send-title">{{selectedScope == 'single' ? '下发单设备指令' : '下发控制指令'}}</text>
-    <text>{{selectedScope == 'single' ? '仅同步到当前选中的设备' : '将当前设置同步到全部路锥'}}</text>
-  </button>
 
   <view wx:if="{{showDevicePicker}}" class="sheet-mask" bindtap="closeDevicePicker"></view>
   <view wx:if="{{showDevicePicker}}" class="bottom-sheet control-device-sheet">
